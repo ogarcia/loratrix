@@ -1689,20 +1689,37 @@ mod tests {
         );
     }
 
+    /// Where the hardware tests are to look for a radio, or nothing when there
+    /// is none to hand.
+    ///
+    /// A MeshCore radio takes **one connection at a time**, so pointing this at
+    /// a node something else is already attached to looks like a working
+    /// handshake followed by the link dropping a second later. A splitter in
+    /// front of the radio is what makes two clients possible.
+    fn radio() -> Option<Transport> {
+        let host = std::env::var_os("LORATRIX_MESHCORE_HOST")?;
+        Some(Transport::Tcp {
+            host: host.to_string_lossy().into_owned(),
+            port: std::env::var("LORATRIX_MESHCORE_PORT")
+                .ok()
+                .and_then(|port| port.parse().ok()),
+        })
+    }
+
     /// Hardware in the loop, which is the only thing that can answer whether the
     /// handshake and the contact list actually work. Ignored by default because
     /// it needs a radio; point it at one and run it explicitly:
     ///
     /// ```sh
-    /// LORATRIX_MESHCORE_HOST=192.168.1.161 cargo test --all-features -- \
-    ///     --ignored --nocapture meshcore
+    /// LORATRIX_MESHCORE_HOST=192.168.1.10 LORATRIX_MESHCORE_PORT=5050 \
+    ///     cargo test --all-features -- --ignored --nocapture meshcore
     /// ```
     ///
     /// It only listens. Nothing is transmitted, so running it costs no airtime.
     #[tokio::test]
     #[ignore = "needs a real MeshCore radio; set LORATRIX_MESHCORE_HOST"]
     async fn talks_to_a_real_meshcore_radio() {
-        let Some(host) = std::env::var_os("LORATRIX_MESHCORE_HOST") else {
+        let Some(link) = radio() else {
             // Skipped rather than failed: running the ignored tests with only one
             // kind of radio to hand should not look like a broken relay.
             println!("LORATRIX_MESHCORE_HOST is unset, so there is no radio to talk to");
@@ -1711,10 +1728,7 @@ mod tests {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .try_init();
-        let backend = backend(Transport::Tcp {
-            host: host.to_string_lossy().into_owned(),
-            port: None,
-        });
+        let backend = backend(link);
 
         let (tx, mut rx) = mpsc::channel(16);
         let listener = tokio::spawn(async move {
@@ -1768,7 +1782,8 @@ mod tests {
     /// told exactly what to say:
     ///
     /// ```sh
-    /// LORATRIX_MESHCORE_HOST=192.168.1.161 \
+    /// LORATRIX_MESHCORE_HOST=192.168.1.10 \
+    /// LORATRIX_MESHCORE_PORT=5050 \
     /// LORATRIX_MESHCORE_CHANNEL=Galicia \
     /// LORATRIX_MESHCORE_SEND="Hello folks" \
     ///     cargo test --all-features -- --ignored --nocapture sends_to
@@ -1781,7 +1796,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "transmits on a real mesh; needs LORATRIX_MESHCORE_HOST and _SEND"]
     async fn sends_to_a_real_meshcore_radio() {
-        let Some(host) = std::env::var_os("LORATRIX_MESHCORE_HOST") else {
+        let Some(link) = radio() else {
             // Skipped rather than failed: running the ignored tests with only one
             // kind of radio to hand should not look like a broken relay.
             println!("LORATRIX_MESHCORE_HOST is unset, so there is no radio to talk to");
@@ -1790,10 +1805,7 @@ mod tests {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .try_init();
-        let backend = Arc::new(backend(Transport::Tcp {
-            host: host.to_string_lossy().into_owned(),
-            port: None,
-        }));
+        let backend = Arc::new(backend(link));
 
         let (tx, mut rx) = mpsc::channel(16);
         let listener = tokio::spawn(async move {
