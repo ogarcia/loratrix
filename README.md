@@ -67,7 +67,7 @@ Cargo features:
 | ------------ | ------- | ----------------------------------------------- |
 | `meshtastic` | yes     | Meshtastic backend                              |
 | `meshcore`   | yes     | MeshCore backend                                |
-| `ble`        | no      | Bluetooth Low Energy transports                 |
+| `ble`        | no      | Bluetooth Low Energy, on Meshtastic             |
 | `e2ee`       | no      | Reserved for Matrix end-to-end encryption       |
 
 At least one backend is required; a build with neither is refused at compile

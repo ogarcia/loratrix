@@ -14,9 +14,11 @@ default = ["meshtastic", "meshcore"]
 # Mesh backends. Either, or both; a build with neither is refused at compile
 # time because it could not relay anything.
 meshtastic = ["dep:meshtastic"]
-meshcore = ["dep:meshcore-rs"]
+meshcore = ["dep:tokio-serial"]
 # Bluetooth Low Energy transports, delegated to whichever backends are on.
-ble = ["meshtastic?/bluetooth-le", "meshcore-rs?/ble"]
+# MeshCore has none to delegate to: its companion protocol over BLE is not
+# implemented here yet, and a network configured for it is refused by name.
+ble = ["meshtastic?/bluetooth-le"]
 # Matrix end-to-end encryption. Reserved for the next iteration: it will swap
 # the lean HTTP MatrixSink for a matrix-sdk one. Declared here so the feature
 # surface and CI matrix exist from the start.
@@ -26,6 +28,8 @@ e2ee = []
 # Async runtime. "signal" is only for graceful shutdown, "net" for the TCP
 # transports; we deliberately do not pull in "fs" or "process".
 tokio = { version = "1", features = [
+  # Reading and writing the MeshCore companion stream, whatever it runs over.
+  "io-util",
   "macros",
   "net",
   "rt-multi-thread",
@@ -67,14 +71,14 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 # are not object-safe yet.
 async-trait = "0.1"
 
-# Mesh backends, both optional. meshcore-rs enables BLE in its own defaults,
-# which would drag btleplug and libdbus-sys into every build and break a static
-# musl one, so its features are named explicitly and BLE is left to ours.
+# Mesh backends, both optional.
 meshtastic = { version = "0.1", optional = true }
-meshcore-rs = { version = "0.2", optional = true, default-features = false, features = [
-  "serial",
-  "tcp",
-] }
+# MeshCore speaks its companion protocol straight down a stream, and that is
+# all this needs from a serial port: tokio's own TCP covers the other
+# transport, and the protocol itself lives in src/mesh/meshcore. Default
+# features off, which keeps libudev-sys — and with it a static musl build —
+# out of the graph.
+tokio-serial = { version = "5", optional = true, default-features = false }
 
 [dev-dependencies]
 # tokio::time::pause, so a test can assert that transmissions are paced without

@@ -13,10 +13,15 @@
 //! names the person being answered, `@[NAME] like this`, and a reaction names
 //! the message by a fingerprint of its text — see [`mc1`].
 //!
-//! Delivery is pull-based. The radio says `MessagesWaiting` and the host calls
-//! `get_msg` until the queue drains, which `start_auto_message_fetching` does
-//! for us. Anything queued from before we connected has to be drained by hand,
-//! because that announcement has already been and gone.
+//! Delivery is pull-based. The radio says there are messages waiting and the
+//! host asks for them one at a time until the queue is empty. Anything queued
+//! from before we connected is drained the same way at startup, because that
+//! announcement has already been and gone.
+//!
+//! The protocol itself is spoken by three modules under this one: [`protocol`]
+//! reads and writes the frames, [`client`] keeps the answers to a command apart
+//! from what the radio pushes on its own, and [`raw`] reads the packets it
+//! reports overhearing.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -27,13 +32,19 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use meshcore_rs::events::{LogData, MeshPacketHeader, SelfInfo};
-use meshcore_rs::{EventPayload, EventType, MeshCore};
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio::time::{Instant, sleep, sleep_until};
 use tracing::{debug, info, trace, warn};
 
+mod client;
 mod mc1;
+mod protocol;
+mod raw;
+
+use client::{CONTACTS_TIMEOUT, Client};
+use protocol::{Response, SelfInfo, command};
+use raw::RawPacket;
 
 use crate::config::{NetworkConfig, NetworkKind, Transport};
 use crate::mesh::{
@@ -66,17 +77,10 @@ const NAME_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 /// that and what arrives is somebody else's traffic.
 const RELAY_WATCH: Duration = Duration::from_secs(12);
 
-/// The `APP_START` command, which opens a companion session.
-const CMD_APP_START: u8 = 0x01;
-
-/// What the radio is told it is talking to.
-///
-/// `meshcore-rs` says `mccli` — the name of the Python command-line client the
-/// crate was modelled on — and gives no way to change it, which is why the
-/// frame is built here instead of calling `send_appstart`. The firmware only
-/// prints the name ("App %s connected"), and that is exactly the place where it
-/// should say who is really connected.
-const APP_NAME: &[u8] = b"loratrix";
+/// What the radio is told it is talking to. The firmware only prints it ("App
+/// %s connected"), and that is exactly the place where it should say who is
+/// really connected.
+const APP_NAME: &str = "loratrix";
 
 /// A broadcast of ours, and the echoes heard while its watch is open.
 ///
@@ -181,11 +185,9 @@ fn verdict(
 ///
 /// Written apart rather than as one run of hex, because the boundaries are the
 /// point: `a3-7f` is two repeaters, and the hop size is the radio's to choose.
-fn hops(header: &MeshPacketHeader) -> String {
-    let size = usize::from(header.path_hash_size).max(1);
-    header
-        .path
-        .chunks(size)
+fn hops(packet: &RawPacket) -> String {
+    packet
+        .hops()
         .map(|hop| hop.iter().map(|byte| format!("{byte:02x}")).collect())
         .collect::<Vec<String>>()
         .join("-")
@@ -225,33 +227,19 @@ fn fingerprint_key(payload: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// The `APP_START` frame: one command byte, seven reserved bytes the firmware
-/// ignores, and then the name of whatever is connecting.
-fn appstart_frame() -> Vec<u8> {
-    let mut frame = vec![0u8; 8];
-    frame[0] = CMD_APP_START;
-    frame.extend_from_slice(APP_NAME);
-    frame
-}
-
 /// Open a companion session, which is what `APP_START` is for: the radio
-/// answers it with its own identity and radio settings.
-///
-/// See [`APP_NAME`] for why the frame is assembled here rather than asked of
-/// the crate.
-async fn appstart(client: &MeshCore) -> Result<SelfInfo> {
-    let frame = appstart_frame();
-
-    let event = client
-        .commands()
-        .lock()
-        .await
-        .send(&frame, Some(EventType::SelfInfo))
+/// answers it with its own identity and radio settings, and says nothing at all
+/// until it has been sent.
+async fn appstart(client: &Client) -> Result<SelfInfo> {
+    let answer = client
+        .ask_one(command::app_start(APP_NAME), |answer| {
+            matches!(answer, Response::SelfInfo(_))
+        })
         .await
         .context("sending appstart")?;
 
-    match event.payload {
-        EventPayload::SelfInfo(info) => Ok(info),
+    match answer {
+        Response::SelfInfo(info) => Ok(info),
         other => bail!("the radio answered APP_START with {other:?}"),
     }
 }
@@ -264,12 +252,26 @@ enum Link {
 }
 
 impl Link {
-    async fn connect(&self) -> Result<MeshCore> {
-        let client = match self {
-            Link::Tcp { host, port } => MeshCore::tcp(host, *port).await,
-            Link::Serial { port, baud } => MeshCore::serial(port, *baud).await,
-        };
-        client.with_context(|| format!("connecting to {self}"))
+    /// Open the link and hand it to a [`Client`], which from here on owns it.
+    async fn connect(&self, network: &str) -> Result<(Client, mpsc::UnboundedReceiver<Response>)> {
+        match self {
+            Link::Tcp { host, port } => {
+                let stream = TcpStream::connect((host.as_str(), *port))
+                    .await
+                    .with_context(|| format!("connecting to {self}"))?;
+                // Every frame is small and the answer to it is waited for, so
+                // Nagle has nothing to coalesce and only delay to add.
+                if let Err(error) = stream.set_nodelay(true) {
+                    debug!(network = %network, %error, "could not turn Nagle off");
+                }
+                Ok(Client::start(stream, network.to_owned()))
+            }
+            Link::Serial { port, baud } => {
+                let stream = tokio_serial::SerialStream::open(&tokio_serial::new(port, *baud))
+                    .with_context(|| format!("opening {self}"))?;
+                Ok(Client::start(stream, network.to_owned()))
+            }
+        }
     }
 }
 
@@ -291,19 +293,20 @@ enum Outcome {
 pub struct MeshCoreBackend {
     id: NetworkId,
     link: Link,
-    /// Advertised names by public-key prefix. A mirror of what the client knows,
-    /// kept because [`MeshBackend::resolve_name`] cannot await.
+    /// Advertised names by public-key prefix. A mirror of the radio's contact
+    /// list, kept because [`MeshBackend::resolve_name`] cannot await.
     names: SyncRwLock<HashMap<[u8; 6], String>>,
     /// The live client, replaced on every reconnect. Sends need it, and they can
-    /// arrive while there is none.
-    client: RwLock<Option<MeshCore>>,
+    /// arrive while there is none. Shared rather than borrowed so that nothing
+    /// holds the lock across a round trip to the radio.
+    client: RwLock<Option<Arc<Client>>>,
     /// Earliest instant at which the next transmission may go out. Behind a
     /// mutex held across the wait, which is what serializes senders.
     next_send: Mutex<Option<Instant>>,
     /// When the contact list was last read, to keep [`NAME_REFRESH_COOLDOWN`].
     names_read_at: Mutex<Option<Instant>>,
     /// Direct messages waiting to be acknowledged, by the tag the radio said to
-    /// expect. The acknowledgement arrives later, as an event of its own.
+    /// expect. The acknowledgement arrives later, pushed on its own.
     awaiting_ack: SyncMutex<HashMap<[u8; 4], oneshot::Sender<bool>>>,
     /// Broadcasts whose repeaters we are still listening for, by watch id.
     /// Shared with the task that closes each watch when its time is up.
@@ -369,70 +372,95 @@ impl MeshCoreBackend {
     /// Connect, then forward messages until the link drops.
     async fn pump(&self, tx: &mpsc::Sender<IncomingMesh>) -> Result<Outcome> {
         self.abandon_acks();
-        let client = self.link.connect().await?;
-
-        // Before anything is asked of the radio: a broadcast receiver only sees
-        // what is sent after it exists, and the answers to those questions are
-        // events like any other.
-        let mut events = client.dispatcher().receiver();
+        let (client, mut pushes) = self.link.connect(&self.id).await?;
+        let client = Arc::new(client);
 
         let info = appstart(&client).await?;
         info!(network = %self.id, link = %self.link, device = %info.name, "connected");
 
         self.load_names(&client).await;
+        *self.client.write().await = Some(Arc::clone(&client));
 
         // Whatever arrived while we were not here. The radio announced it once,
         // and that announcement is gone, so nothing else will ask for these.
-        self.drain_pending(&client).await;
-
-        client.start_auto_message_fetching().await;
-        *self.client.write().await = Some(client);
+        let mut listening = self.drain(&client, tx).await;
 
         let outcome = loop {
-            match events.recv().await {
-                Ok(event) => match self.convert(&event).await {
-                    Some(message) => {
-                        if tx.send(message).await.is_err() {
-                            break Outcome::Stop;
-                        }
+            if !listening {
+                break Outcome::Stop;
+            }
+            // The only notice a dropped link gives: the reading half ended and
+            // took the channel with it.
+            let Some(pushed) = pushes.recv().await else {
+                warn!(network = %self.id, "the radio closed the link");
+                break Outcome::Reconnect;
+            };
+            match pushed {
+                Response::MessagesWaiting => listening = self.drain(&client, tx).await,
+                other => {
+                    if let Some(message) = self.convert(&other).await {
+                        listening = tx.send(message).await.is_ok();
                     }
-                    None if event.event_type == EventType::Disconnected => {
-                        warn!(network = %self.id, "the radio closed the link");
-                        break Outcome::Reconnect;
-                    }
-                    None => {}
-                },
-                // The channel holds 256 events. Falling that far behind means
-                // messages were lost, which is worth saying out loud rather than
-                // discarding the way the crate's own stream helper does.
-                Err(broadcast::error::RecvError::Lagged(count)) => {
-                    warn!(network = %self.id, count, "fell behind and lost events");
                 }
-                Err(broadcast::error::RecvError::Closed) => break Outcome::Reconnect,
             }
         };
 
-        // Taken back before disconnecting, so a send that is already waiting on
-        // the lock finds nothing rather than a dead socket.
-        let client = self.client.write().await.take();
-        if let Some(client) = client {
-            // Not merely polite: the read and write tasks are only stopped here,
-            // and a reconnect would otherwise leave a pair of them behind every
-            // time.
-            if let Err(error) = client.disconnect().await {
-                debug!(network = %self.id, %error, "disconnecting was not clean");
-            }
-        }
+        // Taken back before the link goes, so a send already waiting on the lock
+        // finds nothing rather than a dead socket. Dropping the last reference
+        // to the client is what closes the connection: its task owns the
+        // stream, and a reconnect would otherwise leave one behind every time.
+        drop(self.client.write().await.take());
 
         Ok(outcome)
     }
 
-    /// Turn an event into something the router understands, or nothing.
-    async fn convert(&self, event: &meshcore_rs::MeshCoreEvent) -> Option<IncomingMesh> {
-        match &event.payload {
+    /// Ask for whatever the radio is holding, one message at a time, until it
+    /// says there is no more.
+    ///
+    /// Answers whether the relay is still listening: a closed channel is the
+    /// program shutting down, and there is no point draining into it.
+    async fn drain(&self, client: &Client, tx: &mpsc::Sender<IncomingMesh>) -> bool {
+        for _ in 0..MAX_DRAIN {
+            let answer = client
+                .ask_one(command::sync_next_message(), |answer| {
+                    matches!(
+                        answer,
+                        Response::NoMoreMessages
+                            | Response::ContactMessage(_)
+                            | Response::ChannelMessage(_)
+                    )
+                })
+                .await;
+            match answer {
+                Ok(Response::NoMoreMessages) => return true,
+                Ok(answer) => {
+                    if let Some(message) = self.convert(&answer).await
+                        && tx.send(message).await.is_err()
+                    {
+                        return false;
+                    }
+                }
+                Err(error) => {
+                    debug!(network = %self.id, "stopped draining the queue: {error:#}");
+                    return true;
+                }
+            }
+        }
+        warn!(
+            network = %self.id,
+            MAX_DRAIN,
+            "gave up draining the queue; it should not be this long"
+        );
+        true
+    }
+
+    /// Turn what the radio said into something the router understands, or
+    /// nothing.
+    async fn convert(&self, response: &Response) -> Option<IncomingMesh> {
+        match response {
             // No sender on the wire, so it is dug out of the text, where the
             // sending client wrote it. What is left is the message as typed.
-            EventPayload::ChannelMessage(message) => {
+            Response::ChannelMessage(message) => {
                 let (sender, text) = match split_sender(&message.text) {
                     Some((name, body)) => (
                         Some(Sender {
@@ -454,7 +482,7 @@ impl MeshCoreBackend {
                 if let Some(reaction) = mc1::parse_channel(&text) {
                     return Some(IncomingMesh {
                         network: self.id.clone(),
-                        origin: Origin::Channel(message.channel_idx),
+                        origin: Origin::Channel(message.channel),
                         sender,
                         text: reaction.emoji,
                         // Nothing answers or reacts to a reaction.
@@ -466,7 +494,7 @@ impl MeshCoreBackend {
 
                 Some(IncomingMesh {
                     network: self.id.clone(),
-                    origin: Origin::Channel(message.channel_idx),
+                    origin: Origin::Channel(message.channel),
                     // A reply here points at the person, because that is the only
                     // thing a MeshCore channel message says about itself. Which
                     // also means a message whose name we could not recover cannot
@@ -481,15 +509,15 @@ impl MeshCoreBackend {
                     // has as well.
                     reaction_ref: Some(MessageRef::Digest(mc1::fingerprint(
                         mc1::body(&message.text),
-                        message.sender_timestamp,
+                        message.timestamp,
                     ))),
                     sender,
                     text,
                     reacts_to: None,
                 })
             }
-            EventPayload::ContactMessage(message) => {
-                let prefix = message.sender_prefix;
+            Response::ContactMessage(message) => {
+                let prefix = message.prefix;
                 let sender = Some(Sender {
                     id: Some(PeerId::KeyPrefix(prefix)),
                     long_name: self.name_of(&prefix).await,
@@ -508,7 +536,7 @@ impl MeshCoreBackend {
                         None,
                         Some(MessageRef::Digest(mc1::fingerprint(
                             &message.text,
-                            message.sender_timestamp,
+                            message.timestamp,
                         ))),
                     ),
                 };
@@ -527,13 +555,13 @@ impl MeshCoreBackend {
             // Every packet the radio hears, whoever it was for. Not relayed —
             // it is a diagnostic, and the only window this protocol gives onto
             // what is actually on the air.
-            EventPayload::LogData(log) => {
-                self.log_rf(log);
+            Response::RxLog { snr, rssi, raw } => {
+                self.log_rf(*snr, *rssi, raw);
                 None
             }
             // A direct message of ours reached the far node. The tag is the one
             // the radio told us to expect when it took the message.
-            EventPayload::Ack { tag } => {
+            Response::Ack(tag) => {
                 match self.awaiting_ack.lock() {
                     Ok(mut waiting) => match waiting.remove(tag) {
                         // Nobody left to tell is not a problem: the waiter timed
@@ -550,6 +578,18 @@ impl MeshCoreBackend {
                 }
                 None
             }
+            // Somebody the radio had never heard advertise before. Cheaper than
+            // the round trip [`name_of`] would otherwise make the first time
+            // they say anything.
+            Response::NewContact(contact) => {
+                match self.names.write() {
+                    Ok(mut names) => {
+                        names.insert(contact.prefix(), contact.name.clone());
+                    }
+                    Err(_) => warn!(network = %self.id, "the name cache lock is poisoned"),
+                }
+                None
+            }
             // Everything else the radio says. Logged with its contents rather
             // than merely counted, and on the diagnostic target, because what
             // this protocol reports and when is not written down anywhere and
@@ -558,8 +598,7 @@ impl MeshCoreBackend {
                 trace!(
                     target: "loratrix::rf",
                     network = %self.id,
-                    event = ?event.event_type,
-                    payload = ?other,
+                    response = ?other,
                     "unused"
                 );
                 None
@@ -586,32 +625,32 @@ impl MeshCoreBackend {
     /// The payload of a message is encrypted and stays that way; `packet` is a
     /// fingerprint of those bytes, which is what makes the same packet
     /// recognizable across the hops that repeat it.
-    fn log_rf(&self, log: &LogData) {
-        let Some(header) = log.header.as_ref() else {
+    fn log_rf(&self, snr: f32, rssi: i8, raw: &[u8]) {
+        let Some(packet) = RawPacket::parse(raw) else {
             trace!(
                 target: "loratrix::rf",
                 network = %self.id,
-                snr = log.snr,
-                rssi = log.rssi,
-                bytes = log.payload.len(),
-                "a packet too short to read a header from"
+                snr,
+                rssi,
+                bytes = raw.len(),
+                "a packet too short to read"
             );
             return;
         };
         trace!(
             target: "loratrix::rf",
             network = %self.id,
-            route = ?header.route_type,
-            payload = ?header.payload_type,
-            hops = header.path_len,
-            path = %hops(header),
-            packet = %fingerprint(&log.payload),
-            snr = log.snr,
-            rssi = log.rssi,
-            bytes = log.payload.len(),
+            route = packet.route,
+            payload = packet.payload_type,
+            hops = packet.carried(),
+            path = %hops(&packet),
+            packet = %fingerprint(&packet.payload),
+            snr,
+            rssi,
+            bytes = raw.len(),
             "rf"
         );
-        self.note_echo(header, &log.payload);
+        self.note_echo(&packet);
     }
 
     /// Offer an overheard packet to every open relay watch.
@@ -619,10 +658,8 @@ impl MeshCoreBackend {
     /// Only a channel message that has been through at least one repeater is of
     /// any interest: a packet straight from its sender has been repeated by
     /// nobody, and anything that is not a channel message cannot be ours.
-    fn note_echo(&self, header: &MeshPacketHeader, payload: &[u8]) {
-        if !matches!(header.payload_type, meshcore_rs::PayloadType::GroupText)
-            || header.path_len == 0
-        {
+    fn note_echo(&self, packet: &RawPacket) {
+        if packet.payload_type != raw::PAYLOAD_GRP_TXT || packet.carried() == 0 {
             return;
         }
         let Ok(mut watching) = self.watching.lock() else {
@@ -633,11 +670,10 @@ impl MeshCoreBackend {
             return;
         }
 
-        let packet = fingerprint_key(payload);
-        let size = usize::from(header.path_hash_size).max(1);
+        let fingerprint = fingerprint_key(&packet.payload);
         for echoes in watching.values_mut() {
-            let carried = echoes.heard.entry(packet).or_default();
-            for hop in header.path.chunks(size) {
+            let carried = echoes.heard.entry(fingerprint).or_default();
+            for hop in packet.hops() {
                 carried.insert(hop.to_vec());
             }
         }
@@ -685,28 +721,21 @@ impl MeshCoreBackend {
 
     /// Resolve a sender prefix to an advertised name.
     async fn name_of(&self, prefix: &[u8; 6]) -> Option<String> {
-        let client = self.client.read().await;
-        let client = client.as_ref()?;
-
-        if let Some(contact) = client.get_contact_by_prefix(prefix).await {
-            return Some(contact.adv_name);
+        if let Some(name) = self.resolve_name(&PeerId::KeyPrefix(*prefix)) {
+            return Some(name);
         }
 
-        // Someone we have not met. `ensure_contacts` would not help: it only
-        // fetches while a dirty flag is set, and nothing in the crate ever sets
-        // that flag again after the first load, so ask the radio directly — but
-        // not more often than the cooldown allows, since a stranger may well
-        // send more than one message.
+        // Someone we have not met since the list was read. Ask the radio again,
+        // but not more often than the cooldown allows: a stranger may well send
+        // more than one message, and the answer is every contact it knows.
+        let client = self.client.read().await.clone()?;
         if !self.may_refresh_names().await {
             debug!(network = %self.id, "unknown sender, and the contact list was just read");
             return None;
         }
         debug!(network = %self.id, "unknown sender, refreshing contacts");
-        self.load_names(client).await;
-        client
-            .get_contact_by_prefix(prefix)
-            .await
-            .map(|contact| contact.adv_name)
+        self.load_names(&client).await;
+        self.resolve_name(&PeerId::KeyPrefix(*prefix))
     }
 
     /// Whether enough time has passed to read the contact list again.
@@ -718,20 +747,39 @@ impl MeshCoreBackend {
     }
 
     /// Fetch the contact list and mirror the names for the synchronous lookup.
-    async fn load_names(&self, client: &MeshCore) {
-        let contacts = match client.commands().lock().await.get_contacts(0).await {
-            Ok(contacts) => contacts,
+    ///
+    /// One frame per contact, which on a busy mesh is hundreds of them, so it
+    /// gets a deadline of its own rather than the one a command usually has.
+    async fn load_names(&self, client: &Client) {
+        let answers = match client
+            .ask(
+                command::get_contacts(0),
+                |answer| matches!(answer, Response::ContactEnd(_)),
+                CONTACTS_TIMEOUT,
+            )
+            .await
+        {
+            Ok(answers) => answers,
             Err(error) => {
-                warn!(network = %self.id, %error, "could not read the contact list");
+                warn!(network = %self.id, "could not read the contact list: {error:#}");
                 return;
             }
         };
+        // A list that was refused is not an empty list, and replacing the
+        // mirror with it would forget every name we have.
+        if answers.iter().any(|a| matches!(a, Response::Error(_))) {
+            warn!(network = %self.id, "the radio refused the contact list");
+            return;
+        }
 
         *self.names_read_at.lock().await = Some(Instant::now());
 
-        let mirrored: HashMap<[u8; 6], String> = contacts
+        let mirrored: HashMap<[u8; 6], String> = answers
             .iter()
-            .map(|contact| (contact.prefix(), contact.adv_name.clone()))
+            .filter_map(|answer| match answer {
+                Response::Contact(contact) => Some((contact.prefix(), contact.name.clone())),
+                _ => None,
+            })
             .collect();
         debug!(network = %self.id, contacts = mirrored.len(), "contact list loaded");
 
@@ -741,28 +789,6 @@ impl MeshCoreBackend {
         }
     }
 
-    /// Ask for whatever is already queued on the radio, until it says there is
-    /// no more. The messages come back as events like any other, so there is
-    /// nothing to do with what these calls return.
-    async fn drain_pending(&self, client: &MeshCore) {
-        for _ in 0..MAX_DRAIN {
-            match client.commands().lock().await.get_msg().await {
-                Ok(Some(_)) => {}
-                Ok(None) => return,
-                Err(error) => {
-                    debug!(network = %self.id, %error, "stopped draining the queue");
-                    return;
-                }
-            }
-        }
-        warn!(
-            network = %self.id,
-            MAX_DRAIN,
-            "gave up draining the queue; it should not be this long"
-        );
-    }
-
-    /// Wait until this network's turn to transmit comes round.
     /// What a reaction from Matrix says and what it is about, refusing what
     /// this protocol has no way of writing.
     ///
@@ -802,6 +828,7 @@ impl MeshCoreBackend {
         Ok(())
     }
 
+    /// Wait until this network's turn to transmit comes round.
     async fn pace(&self) {
         let mut next_send = self.next_send.lock().await;
         if let Some(at) = *next_send {
@@ -810,18 +837,19 @@ impl MeshCoreBackend {
         *next_send = Some(Instant::now() + MIN_SEND_INTERVAL);
     }
 
-    /// The live client, or an error naming what is wrong.
-    async fn connected(&self) -> Result<tokio::sync::RwLockReadGuard<'_, Option<MeshCore>>> {
-        let client = self.client.read().await;
-        if client.is_none() {
-            bail!("network {:?} is not connected", self.id);
+    /// The live client, or an error naming what is wrong. Handed over as a
+    /// reference of its own, so that waiting for the radio to answer holds no
+    /// lock on the backend.
+    async fn connected(&self) -> Result<Arc<Client>> {
+        match self.client.read().await.clone() {
+            Some(client) => Ok(client),
+            None => bail!("network {:?} is not connected", self.id),
         }
-        Ok(client)
     }
 }
 
-/// Bound on the startup drain, so a radio that answers "one more" forever cannot
-/// keep the backend from ever reaching its event loop.
+/// Bound on a drain, so a radio that answers "one more" forever cannot keep the
+/// backend from ever reaching its event loop.
 const MAX_DRAIN: usize = 256;
 
 /// How many channel slots to ask a radio about when listing what it is
@@ -895,18 +923,16 @@ impl MeshBackend for MeshCoreBackend {
         // Opened before the message goes out, because a repeater is quick and
         // an echo arriving before we were listening is an echo missed.
         let relays = self.watch_relays();
-        // Stamped here rather than left to the crate, because the fingerprint
+        // Stamped here rather than left to the radio, because the fingerprint
         // every other client will take of this message is over the text and
         // this number, and one we did not see is one we cannot recognize a
         // reaction to.
         let stamped = now_secs();
         client
-            .as_ref()
-            .expect("checked just above")
-            .commands()
-            .lock()
-            .await
-            .send_channel_msg(channel, text, Some(stamped))
+            .ask_one(
+                command::send_channel_text(channel, stamped, text),
+                |answer| matches!(answer, Response::Ok | Response::MessageSent { .. }),
+            )
             .await
             .with_context(|| format!("sending on {} channel {channel}", self.id))?;
 
@@ -932,14 +958,14 @@ impl MeshBackend for MeshCoreBackend {
         self.pace().await;
         let stamped = now_secs();
         let sent = client
-            .as_ref()
-            .expect("checked just above")
-            .commands()
-            .lock()
-            .await
-            .send_msg(&prefix[..], text, Some(stamped))
+            .ask_one(command::send_text(prefix, stamped, text), |answer| {
+                matches!(answer, Response::MessageSent { .. })
+            })
             .await
             .with_context(|| format!("sending a direct message on {}", self.id))?;
+        let Response::MessageSent { tag, timeout_ms } = sent else {
+            bail!("the radio did not say it had taken the message");
+        };
 
         // The radio says which tag to expect and how long it is worth waiting,
         // so neither has to be guessed at. Registered after the send, because a
@@ -947,7 +973,7 @@ impl MeshBackend for MeshCoreBackend {
         let (tx, ack) = oneshot::channel();
         match self.awaiting_ack.lock() {
             Ok(mut waiting) => {
-                waiting.insert(sent.expected_ack, tx);
+                waiting.insert(tag, tx);
             }
             Err(_) => warn!(network = %self.id, "the pending-ack lock is poisoned"),
         }
@@ -956,7 +982,7 @@ impl MeshBackend for MeshCoreBackend {
             // received, which is what a reaction to it will name.
             reaction_ref: Some(MessageRef::Digest(mc1::fingerprint(text, stamped))),
             ack,
-            within: Duration::from_millis(u64::from(sent.suggested_timeout)),
+            within: Duration::from_millis(u64::from(timeout_ms)),
         })
     }
 
@@ -981,12 +1007,10 @@ impl MeshBackend for MeshCoreBackend {
         let client = self.connected().await?;
         self.pace().await;
         client
-            .as_ref()
-            .expect("checked just above")
-            .commands()
-            .lock()
-            .await
-            .send_channel_msg(channel, &text, Some(now_secs()))
+            .ask_one(
+                command::send_channel_text(channel, now_secs(), &text),
+                |answer| matches!(answer, Response::Ok | Response::MessageSent { .. }),
+            )
             .await
             .with_context(|| format!("reacting on {} channel {channel}", self.id))?;
         Ok(())
@@ -1010,12 +1034,9 @@ impl MeshBackend for MeshCoreBackend {
         // annotation, and the tag would be registered for a reader that never
         // comes.
         client
-            .as_ref()
-            .expect("checked just above")
-            .commands()
-            .lock()
-            .await
-            .send_msg(&prefix[..], &text, Some(now_secs()))
+            .ask_one(command::send_text(prefix, now_secs(), &text), |answer| {
+                matches!(answer, Response::MessageSent { .. })
+            })
             .await
             .with_context(|| format!("reacting in a direct message on {}", self.id))?;
         Ok(())
@@ -1032,6 +1053,7 @@ impl MeshBackend for MeshCoreBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocol::{ChannelMessage, ContactMessage};
 
     fn network(transport: Transport) -> NetworkConfig {
         NetworkConfig {
@@ -1045,11 +1067,18 @@ mod tests {
         MeshCoreBackend::new(&network(transport)).expect("valid transport")
     }
 
+    fn offline() -> MeshCoreBackend {
+        backend(Transport::Tcp {
+            host: "radio".to_owned(),
+            port: None,
+        })
+    }
+
     /// The radio logs the name of whatever connects to it, and what it should
-    /// log is us rather than the crate's borrowed `mccli`.
+    /// log is us.
     #[test]
     fn the_handshake_names_this_relay() {
-        let frame = appstart_frame();
+        let frame = command::app_start(APP_NAME);
 
         assert_eq!(frame[0], 0x01, "APP_START");
         assert_eq!(&frame[1..8], &[0; 7], "reserved");
@@ -1060,23 +1089,21 @@ mod tests {
     /// boundaries between them have to survive being printed.
     #[test]
     fn hops_are_printed_one_repeater_at_a_time() {
-        let header = |size: u8, path: Vec<u8>| MeshPacketHeader {
-            route_type: meshcore_rs::RouteType::Flood,
-            payload_type: meshcore_rs::PayloadType::GroupText,
-            payload_version: 0,
-            transport_code: None,
-            path_len: u8::try_from(path.len()).unwrap_or(0) / size.max(1),
-            path_hash_size: size,
+        let packet = |size: u8, path: Vec<u8>| RawPacket {
+            route: 1,
+            payload_type: raw::PAYLOAD_GRP_TXT,
+            path_len: (u8::try_from(path.len()).unwrap_or(0) / size) | ((size - 1) << 6),
             path,
+            payload: vec![0xff],
         };
 
-        assert_eq!(hops(&header(1, vec![0xa3, 0x7f])), "a3-7f");
+        assert_eq!(hops(&packet(1, vec![0xa3, 0x7f])), "a3-7f");
         assert_eq!(
-            hops(&header(2, vec![0xa3, 0x7f, 0x01, 0x02])),
+            hops(&packet(2, vec![0xa3, 0x7f, 0x01, 0x02])),
             "a37f-0102",
             "a two-byte hash is one repeater, not two"
         );
-        assert_eq!(hops(&header(1, Vec::new())), "", "straight from the sender");
+        assert_eq!(hops(&packet(1, Vec::new())), "", "straight from the sender");
     }
 
     /// What makes a retransmission recognizable as the same packet: the payload
@@ -1097,49 +1124,44 @@ mod tests {
     /// coming back, and neither is a message for Matrix.
     #[tokio::test]
     async fn an_overheard_packet_is_not_a_message() {
-        let relayed = backend(Transport::Tcp {
-            host: "127.0.0.1".to_owned(),
-            port: None,
-        })
-        .convert(&meshcore_rs::MeshCoreEvent::new(
-            EventType::LogData,
-            EventPayload::LogData(LogData {
+        let relayed = offline()
+            .convert(&Response::RxLog {
                 snr: 10.5,
                 rssi: -80,
-                header: None,
-                advertisement: None,
-                payload: vec![1, 2, 3],
-            }),
-        ))
-        .await;
+                raw: vec![1, 2, 3],
+            })
+            .await;
 
         assert!(relayed.is_none());
     }
 
-    fn offline() -> MeshCoreBackend {
-        backend(Transport::Tcp {
-            host: "127.0.0.1".to_owned(),
-            port: None,
-        })
-    }
-
-    /// An overheard channel packet, as the radio reports one.
-    fn overheard(payload: &[u8], hops: &[&[u8]], hash_size: u8) -> LogData {
-        LogData {
+    /// A packet on the air, laid out the way the radio reports one: the header
+    /// with the route and what it carries, the path length with the width of
+    /// each hash in its top two bits, the hops, and the sealed payload.
+    fn air(payload_type: u8, payload: &[u8], hops: &[&[u8]], hash_size: u8) -> Response {
+        // Route 1 floods without the region codes, so the path starts here.
+        let mut raw = vec![(payload_type << 2) | 1];
+        raw.push(u8::try_from(hops.len()).unwrap_or(0) | ((hash_size - 1) << 6));
+        raw.extend(hops.concat());
+        raw.extend_from_slice(payload);
+        Response::RxLog {
             snr: 11.0,
             rssi: -90,
-            header: Some(MeshPacketHeader {
-                route_type: meshcore_rs::RouteType::Flood,
-                payload_type: meshcore_rs::PayloadType::GroupText,
-                payload_version: 1,
-                transport_code: None,
-                path_len: u8::try_from(hops.len()).unwrap_or(0),
-                path_hash_size: hash_size,
-                path: hops.concat(),
-            }),
-            advertisement: None,
-            payload: payload.to_vec(),
+            raw,
         }
+    }
+
+    /// An overheard channel packet, which is the only kind that could be ours.
+    fn overheard(payload: &[u8], hops: &[&[u8]], hash_size: u8) -> Response {
+        air(raw::PAYLOAD_GRP_TXT, payload, hops, hash_size)
+    }
+
+    /// Hand the backend a packet the way the pump does.
+    async fn overhear(backend: &MeshCoreBackend, packet: Response) {
+        assert!(
+            backend.convert(&packet).await.is_none(),
+            "an overheard packet is never relayed"
+        );
     }
 
     /// What a watch answers, with the clock wound forward so the listening
@@ -1163,8 +1185,8 @@ mod tests {
         let watch = backend.watch_relays();
 
         // The same message heard twice, from two different repeaters.
-        backend.log_rf(&overheard(b"encrypted", &[&[0x1e, 0x35]], 2));
-        backend.log_rf(&overheard(b"encrypted", &[&[0xa3, 0x01]], 2));
+        overhear(&backend, overheard(b"encrypted", &[&[0x1e, 0x35]], 2)).await;
+        overhear(&backend, overheard(b"encrypted", &[&[0xa3, 0x01]], 2)).await;
 
         assert_eq!(heard(watch).await, Some(2));
     }
@@ -1176,8 +1198,8 @@ mod tests {
         let backend = offline();
         let watch = backend.watch_relays();
 
-        backend.log_rf(&overheard(b"encrypted", &[&[0x1e, 0x35]], 2));
-        backend.log_rf(&overheard(b"encrypted", &[&[0x1e, 0x35]], 2));
+        overhear(&backend, overheard(b"encrypted", &[&[0x1e, 0x35]], 2)).await;
+        overhear(&backend, overheard(b"encrypted", &[&[0x1e, 0x35]], 2)).await;
 
         assert_eq!(heard(watch).await, Some(1));
     }
@@ -1200,8 +1222,8 @@ mod tests {
         let backend = offline();
         let watch = backend.watch_relays();
 
-        backend.log_rf(&overheard(b"ours, probably", &[&[0x1e, 0x35]], 2));
-        backend.log_rf(&overheard(b"somebody else's", &[&[0xa3, 0x01]], 2));
+        overhear(&backend, overheard(b"ours, probably", &[&[0x1e, 0x35]], 2)).await;
+        overhear(&backend, overheard(b"somebody else's", &[&[0xa3, 0x01]], 2)).await;
 
         assert_eq!(heard(watch).await, None);
     }
@@ -1214,7 +1236,7 @@ mod tests {
         let backend = offline();
         let watch = backend.watch_relays();
 
-        backend.log_rf(&overheard(b"straight from the sender", &[], 1));
+        overhear(&backend, overheard(b"straight from the sender", &[], 1)).await;
 
         assert_eq!(heard(watch).await, Some(0));
     }
@@ -1227,11 +1249,8 @@ mod tests {
         let backend = offline();
         let watch = backend.watch_relays();
 
-        let mut advert = overheard(b"an advert", &[&[0x1e, 0x35]], 2);
-        if let Some(header) = advert.header.as_mut() {
-            header.payload_type = meshcore_rs::PayloadType::Advert;
-        }
-        backend.log_rf(&advert);
+        // Payload type 4 is an advertisement.
+        overhear(&backend, air(0x04, b"an advert", &[&[0x1e, 0x35]], 2)).await;
 
         assert_eq!(heard(watch).await, Some(0));
     }
@@ -1244,10 +1263,10 @@ mod tests {
         no_waiting();
         let backend = offline();
         let first = backend.watch_relays();
-        backend.log_rf(&overheard(b"the first", &[&[0x1e, 0x35]], 2));
+        overhear(&backend, overheard(b"the first", &[&[0x1e, 0x35]], 2)).await;
 
         let second = backend.watch_relays();
-        backend.log_rf(&overheard(b"the second", &[&[0xa3, 0x01]], 2));
+        overhear(&backend, overheard(b"the second", &[&[0xa3, 0x01]], 2)).await;
 
         assert_eq!(
             heard(first).await,
@@ -1307,10 +1326,7 @@ mod tests {
 
     #[test]
     fn resolves_a_mirrored_contact_name() {
-        let backend = backend(Transport::Tcp {
-            host: "radio".to_owned(),
-            port: None,
-        });
+        let backend = offline();
 
         let prefix = [1, 2, 3, 4, 5, 6];
         backend
@@ -1327,12 +1343,33 @@ mod tests {
         assert_eq!(backend.resolve_name(&PeerId::Node(1)), None);
     }
 
+    /// A contact the radio meets while we are connected is learned from the
+    /// announcement, which saves asking for all of them the first time they
+    /// say something.
+    #[tokio::test]
+    async fn a_new_contact_is_remembered_as_it_arrives() {
+        let backend = offline();
+        let contact = protocol::Contact {
+            public_key: [0xab; 32],
+            name: "Faro".to_owned(),
+        };
+
+        assert!(
+            backend
+                .convert(&Response::NewContact(contact))
+                .await
+                .is_none(),
+            "meeting somebody is not a message"
+        );
+        assert_eq!(
+            backend.resolve_name(&PeerId::KeyPrefix([0xab; 6])),
+            Some("Faro".to_owned())
+        );
+    }
+
     #[tokio::test]
     async fn refuses_to_send_while_disconnected() {
-        let backend = backend(Transport::Tcp {
-            host: "radio".to_owned(),
-            port: None,
-        });
+        let backend = offline();
 
         let error = backend
             .send_channel(0, "hola", None)
@@ -1343,10 +1380,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_direct_message_to_a_meshtastic_address() {
-        let backend = backend(Transport::Tcp {
-            host: "radio".to_owned(),
-            port: None,
-        });
+        let backend = offline();
 
         let error = backend
             .send_direct(&PeerId::Node(7), "hola")
@@ -1360,10 +1394,7 @@ mod tests {
 
     #[tokio::test]
     async fn paces_transmissions() {
-        let backend = backend(Transport::Tcp {
-            host: "radio".to_owned(),
-            port: None,
-        });
+        let backend = offline();
 
         // The first goes out at once and sets the floor for the next.
         tokio::time::pause();
@@ -1403,28 +1434,32 @@ mod tests {
 
     /// A radio accepts one connection at a time, so there is no way to send this
     /// backend a message from a phone while it is attached, and catching real
-    /// traffic is a matter of waiting for a stranger. The events are therefore
-    /// built here exactly as the reader emits them, which tests the part that is
-    /// ours: turning the crate's types into the router's.
-    fn channel_event(channel_idx: u8, text: &str) -> meshcore_rs::MeshCoreEvent {
-        meshcore_rs::MeshCoreEvent::new(
-            EventType::ChannelMsgRecv,
-            EventPayload::ChannelMessage(meshcore_rs::ChannelMessage {
-                channel_idx,
-                path_len: 2,
-                txt_type: 0,
-                sender_timestamp: 1_770_000_000,
-                text: text.to_owned(),
-                snr: Some(9.5),
-            }),
-        )
+    /// traffic is a matter of waiting for a stranger. The messages are therefore
+    /// built here exactly as the radio sends them, which tests the part that is
+    /// ours: turning what the protocol says into what the router reads.
+    fn channel_event(channel: u8, text: &str) -> Response {
+        Response::ChannelMessage(ChannelMessage {
+            channel,
+            text_type: 0,
+            timestamp: 1_770_000_000,
+            text: text.to_owned(),
+        })
+    }
+
+    fn direct_event(prefix: [u8; 6], text: &str) -> Response {
+        Response::ContactMessage(ContactMessage {
+            prefix,
+            text_type: 0,
+            timestamp: 1_770_000_000,
+            text: text.to_owned(),
+        })
     }
 
     /// The fingerprint everybody on the channel can compute, which is the only
     /// thing a reaction has to point with.
     #[tokio::test]
     async fn a_channel_message_says_what_a_reaction_to_it_would_name() {
-        let message = offline_backend()
+        let message = offline()
             .convert(&channel_event(0, "ALICE: hola a todos"))
             .await
             .expect("a message");
@@ -1446,7 +1481,7 @@ mod tests {
     /// other, carrying a convention.
     #[tokio::test]
     async fn a_channel_reaction_arrives_as_a_reaction() {
-        let message = offline_backend()
+        let message = offline()
             .convert(&channel_event(0, "BOB: @[ALICE]😂\ntdrfsa84"))
             .await
             .expect("a reaction");
@@ -1469,7 +1504,7 @@ mod tests {
     /// Between two people there is nobody to name, so the marker goes.
     #[tokio::test]
     async fn a_direct_reaction_arrives_as_a_reaction() {
-        let message = offline_backend()
+        let message = offline()
             .convert(&direct_event([1, 2, 3, 4, 5, 6], "👍\nb45pc4ek"))
             .await
             .expect("a reaction");
@@ -1485,7 +1520,7 @@ mod tests {
     /// easiest to confuse with.
     #[tokio::test]
     async fn a_reply_is_not_a_reaction() {
-        let message = offline_backend()
+        let message = offline()
             .convert(&channel_event(0, "BOB: @[ALICE] hola Alice"))
             .await
             .expect("a message");
@@ -1494,33 +1529,11 @@ mod tests {
         assert_eq!(message.text, "@[ALICE] hola Alice");
     }
 
-    fn direct_event(sender_prefix: [u8; 6], text: &str) -> meshcore_rs::MeshCoreEvent {
-        meshcore_rs::MeshCoreEvent::new(
-            EventType::ContactMsgRecv,
-            EventPayload::ContactMessage(meshcore_rs::ContactMessage {
-                sender_prefix,
-                path_len: 0,
-                txt_type: 0,
-                sender_timestamp: 1_770_000_000,
-                text: text.to_owned(),
-                snr: None,
-                signature: None,
-            }),
-        )
-    }
-
-    fn offline_backend() -> MeshCoreBackend {
-        backend(Transport::Tcp {
-            host: "radio".to_owned(),
-            port: None,
-        })
-    }
-
     /// Word for word what a radio on the Galicia channel actually sent us, in
     /// answer to a message from this relay.
     #[tokio::test]
     async fn a_channel_message_gives_up_its_sender() {
-        let backend = offline_backend();
+        let backend = offline();
         let message = backend
             .convert(&channel_event(
                 1,
@@ -1546,7 +1559,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_channel_message_without_the_convention_is_left_alone() {
-        let backend = offline_backend();
+        let backend = offline();
         let message = backend
             .convert(&channel_event(1, "bos dias a todos"))
             .await
@@ -1596,7 +1609,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_direct_message_arrives_with_its_sender_address() {
-        let backend = offline_backend();
+        let backend = offline();
         let prefix = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x01];
         let message = backend
             .convert(&direct_event(prefix, "estas ahi?"))
@@ -1617,7 +1630,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_direct_message_carries_a_known_contact_name() {
-        let backend = offline_backend();
+        let backend = offline();
         let prefix = [1, 2, 3, 4, 5, 6];
         backend
             .names
@@ -1625,33 +1638,38 @@ mod tests {
             .expect("uncontended")
             .insert(prefix, "Alice".to_owned());
 
-        // Without a live client the lookup cannot reach the radio, so this is the
-        // mirror answering, which is the same path resolve_name uses.
+        let message = backend
+            .convert(&direct_event(prefix, "estas ahi?"))
+            .await
+            .expect("a direct message must be relayed");
+
+        // The mirror answers without a radio to ask, which is the same path
+        // resolve_name takes.
         assert_eq!(
-            backend.resolve_name(&PeerId::KeyPrefix(prefix)),
+            message.sender.and_then(|sender| sender.long_name),
             Some("Alice".to_owned())
         );
     }
 
     #[tokio::test]
     async fn everything_that_is_not_a_message_is_ignored() {
-        let backend = offline_backend();
-        for event in [
-            meshcore_rs::MeshCoreEvent::new(EventType::Battery, EventPayload::None),
-            meshcore_rs::MeshCoreEvent::new(EventType::Advertisement, EventPayload::None),
-            meshcore_rs::MeshCoreEvent::new(EventType::Disconnected, EventPayload::None),
+        let backend = offline();
+        for response in [
+            Response::Ok,
+            Response::NoMoreMessages,
+            Response::ContactEnd(0),
+            Response::Other(0x80),
         ] {
             assert!(
-                backend.convert(&event).await.is_none(),
-                "{:?} is not a message",
-                event.event_type
+                backend.convert(&response).await.is_none(),
+                "{response:?} is not a message"
             );
         }
     }
 
     #[tokio::test]
     async fn the_contact_refresh_cooldown_holds() {
-        let backend = offline_backend();
+        let backend = offline();
         assert!(
             backend.may_refresh_names().await,
             "the first look must be allowed"
@@ -1772,7 +1790,7 @@ mod tests {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .try_init();
-        let backend = std::sync::Arc::new(backend(Transport::Tcp {
+        let backend = Arc::new(backend(Transport::Tcp {
             host: host.to_string_lossy().into_owned(),
             port: None,
         }));
@@ -1790,7 +1808,7 @@ mod tests {
         // The pump has to keep running throughout: it is what holds the link open
         // and what would show a reply arriving.
         let pumping = tokio::spawn({
-            let backend = backend.clone();
+            let backend = Arc::clone(&backend);
             async move { backend.pump(&tx).await }
         });
 
@@ -1803,12 +1821,18 @@ mod tests {
         }
 
         let channels = {
-            let client = backend.client.read().await;
-            let client = client.as_ref().expect("connected just above");
+            let client = backend.connected().await.expect("connected just above");
             let mut found = Vec::new();
             for index in 0..MAX_CHANNELS {
-                match client.commands().lock().await.get_channel(index).await {
-                    Ok(info) if !info.name.is_empty() => found.push((index, info.name)),
+                let answer = client
+                    .ask_one(command::get_channel(index), |answer| {
+                        matches!(answer, Response::ChannelInfo { .. })
+                    })
+                    .await;
+                match answer {
+                    Ok(Response::ChannelInfo { name, .. }) if !name.is_empty() => {
+                        found.push((index, name));
+                    }
                     Ok(_) => {}
                     Err(error) => {
                         println!("channel {index} could not be read: {error}");

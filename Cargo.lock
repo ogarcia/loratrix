@@ -855,12 +855,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "meshcore-rs",
  "meshtastic",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-serial",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -895,23 +895,6 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
-
-[[package]]
-name = "meshcore-rs"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d54efb1ab62a0452c82dec34a39db419ac6a525773eae4da835cbf77a233b2ae"
-dependencies = [
- "btleplug",
- "bytes",
- "futures",
- "thiserror 2.0.21",
- "tokio",
- "tokio-serial",
- "tokio-stream",
- "tracing",
- "uuid",
-]
 
 [[package]]
 name = "meshtastic"
