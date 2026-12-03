@@ -34,6 +34,44 @@ use crate::mesh::{
     PeerId, Reaction, Sender,
 };
 
+/// The alert marker Meshtastic sends inside the text itself.
+///
+/// A node with `canned_message.send_bell` set appends an ASCII BEL to every
+/// predefined message it sends, and `detection_sensor.send_bell` does the same
+/// for a sensor alarm. The receiving firmware looks for the byte in the payload
+/// (`MeshService::isAlertPayload`) and sounds its buzzer or vibrates where
+/// `external_notification.alert_bell*` asks it to — which is the whole point:
+/// `alert_message` sounds for any message, and the bell is how one message says
+/// "this one is worth a noise".
+///
+/// It is a control character in the middle of somebody's sentence, and nothing
+/// outside that firmware does anything with it, so it is turned into something
+/// a person can read instead. See [`rung`].
+const BELL: char = '\u{7}';
+
+/// What stands in for it once the text reaches somewhere with no buzzer.
+const BELL_MARK: &str = "🔔";
+
+/// Replace Meshtastic's in-band alert marker with a visible one.
+///
+/// Written at the end of the text by the sending radio, so it is lifted out of
+/// wherever it sits and one mark is put at the end — a message is an alert or
+/// it is not, and two bells in it do not make it twice as urgent.
+fn rung(text: &str) -> String {
+    if !text.contains(BELL) {
+        return text.to_owned();
+    }
+    let said: String = text
+        .chars()
+        .filter(|character| *character != BELL)
+        .collect();
+    let said = said.trim_end();
+    if said.is_empty() {
+        return BELL_MARK.to_owned();
+    }
+    format!("{said} {BELL_MARK}")
+}
+
 /// Every node, rather than one of them. Meshtastic has no constant for it.
 const BROADCAST_ADDR: u32 = 0xffff_ffff;
 
@@ -374,7 +412,7 @@ impl MeshtasticBackend {
         // corrupt or from something that is not a chat client, and guessing at
         // the bytes would put mojibake on Matrix.
         let text = match String::from_utf8(data.payload) {
-            Ok(text) if !text.is_empty() => text,
+            Ok(text) if !text.is_empty() => rung(&text),
             Ok(_) => return None,
             Err(error) => {
                 debug!(network = %self.id, from = packet.from, %error, "text was not utf-8");
@@ -1076,6 +1114,32 @@ mod tests {
             .expect("a Meshtastic packet says who sent it");
         assert_eq!(sender.id, Some(PeerId::Node(7)));
         assert_eq!(sender.display_name(), Some("Alice Cooper"));
+    }
+
+    /// Word for word what a radio with `canned_message.send_bell` puts on the
+    /// air: the predefined text with an ASCII BEL stuck on the end, which the
+    /// receiving firmware reads as "sound the buzzer" and everything else
+    /// carries around as a control character.
+    #[test]
+    fn a_canned_message_rings_where_there_is_no_buzzer() {
+        let backend = offline_backend();
+        let message = backend
+            .message(text_packet(7, BROADCAST_ADDR, 0, "Recibido\u{7}"))
+            .expect("a canned message is a message");
+
+        assert_eq!(message.text, "Recibido 🔔");
+    }
+
+    #[test]
+    fn the_bell_is_lifted_out_wherever_it_sits() {
+        // One mark, at the end, however many came and wherever they were.
+        assert_eq!(rung("\u{7}vuelvo ya\u{7}"), "vuelvo ya 🔔");
+        // Even in the middle, which no firmware writes but nothing forbids.
+        assert_eq!(rung("a medias\u{7}palabra"), "a mediaspalabra 🔔");
+        // A message that is nothing but an alarm still says something.
+        assert_eq!(rung("\u{7}"), "🔔");
+        // And text without one is not touched at all.
+        assert_eq!(rung("bos dias"), "bos dias");
     }
 
     #[test]

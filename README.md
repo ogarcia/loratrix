@@ -398,6 +398,30 @@ budget. A refusal from the mesh is marked as soon as it arrives rather than at
 the end of the wait, and a link that drops with an answer still in flight marks
 it at once rather than leaving it hanging.
 
+### The bell inside the text
+
+A Meshtastic node with `canned_message.send_bell` set appends an ASCII BEL to
+every predefined message it sends, and `detection_sensor.send_bell` does the
+same for a sensor alarm. It is not decoration: the receiving firmware scans the
+payload for that byte (`MeshService::isAlertPayload`) and sounds its buzzer or
+vibrates where `external_notification.alert_bell*` asks it to. `alert_message`
+sounds for any message at all, so the bell is how one message says *this one is
+worth a noise*.
+
+The marker travels inside the text, with no field of its own, so anything that
+does not know about it carries a control character around in the middle of
+somebody's sentence. Relayed here it becomes a mark that reads the same
+everywhere:
+
+```text
+Recibido 🔔
+```
+
+One mark, at the end, however many bells came and wherever they sat — a message
+is an alert or it is not. Nothing goes the other way: a 🔔 written in Matrix is
+an emoji, and spending a payload byte on turning it into an alarm is a decision
+for whoever is holding the radio.
+
 ## A hop limit of zero is not a default
 
 Meshtastic packets carry a hop limit: how many times another node may repeat them.
