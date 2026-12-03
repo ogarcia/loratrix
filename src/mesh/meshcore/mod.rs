@@ -1300,10 +1300,10 @@ mod tests {
     #[test]
     fn resolves_the_default_tcp_port() {
         let backend = backend(Transport::Tcp {
-            host: "192.168.1.161".to_owned(),
+            host: "192.0.2.161".to_owned(),
             port: None,
         });
-        assert_eq!(backend.link.to_string(), "192.168.1.161:5000");
+        assert_eq!(backend.link.to_string(), "192.0.2.161:5000");
     }
 
     #[test]
@@ -1711,7 +1711,7 @@ mod tests {
     /// it needs a radio; point it at one and run it explicitly:
     ///
     /// ```sh
-    /// LORATRIX_MESHCORE_HOST=192.168.1.10 LORATRIX_MESHCORE_PORT=5050 \
+    /// LORATRIX_MESHCORE_HOST=192.0.2.10 LORATRIX_MESHCORE_PORT=5050 \
     ///     cargo test --all-features -- --ignored --nocapture meshcore
     /// ```
     ///
@@ -1782,7 +1782,7 @@ mod tests {
     /// told exactly what to say:
     ///
     /// ```sh
-    /// LORATRIX_MESHCORE_HOST=192.168.1.10 \
+    /// LORATRIX_MESHCORE_HOST=192.0.2.10 \
     /// LORATRIX_MESHCORE_PORT=5050 \
     /// LORATRIX_MESHCORE_CHANNEL=Galicia \
     /// LORATRIX_MESHCORE_SEND="Hello folks" \

@@ -1066,12 +1066,12 @@ mod tests {
     fn resolves_the_default_tcp_port() {
         assert_eq!(
             backend(Transport::Tcp {
-                host: "192.168.1.41".to_owned(),
+                host: "192.0.2.41".to_owned(),
                 port: None,
             })
             .link
             .to_string(),
-            "192.168.1.41:4403"
+            "192.0.2.41:4403"
         );
     }
 
@@ -1546,11 +1546,28 @@ mod tests {
         assert!(error.to_string().contains("`ble` feature"), "{error}");
     }
 
-    /// Hardware in the loop. Ignored because it needs a radio; point it at one and
-    /// run it explicitly:
+    /// Where the hardware test is to look for a radio, or nothing when there is
+    /// none to hand.
+    ///
+    /// `LORATRIX_MESHTASTIC_PORT` is there because what answers is not always
+    /// the radio: a node serves a limited number of clients, so a mesh that is
+    /// being used for anything else usually has a proxy or a splitter in front
+    /// of it, and that is what a test should be pointed at.
+    fn radio() -> Option<Transport> {
+        let host = std::env::var_os("LORATRIX_MESHTASTIC_HOST")?;
+        Some(Transport::Tcp {
+            host: host.to_string_lossy().into_owned(),
+            port: std::env::var("LORATRIX_MESHTASTIC_PORT")
+                .ok()
+                .and_then(|port| port.parse().ok()),
+        })
+    }
+
+    /// Hardware in the loop. Ignored because it needs a radio; point it at one,
+    /// or at whatever is fronting it, and run it explicitly:
     ///
     /// ```sh
-    /// LORATRIX_MESHTASTIC_HOST=192.168.1.41 cargo test --all-features -- \
+    /// LORATRIX_MESHTASTIC_HOST=192.0.2.41 cargo test --all-features -- \
     ///     --ignored --nocapture meshtastic_radio
     /// ```
     ///
@@ -1558,7 +1575,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a real Meshtastic radio; set LORATRIX_MESHTASTIC_HOST"]
     async fn talks_to_a_real_meshtastic_radio() {
-        let Some(host) = std::env::var_os("LORATRIX_MESHTASTIC_HOST") else {
+        let Some(link) = radio() else {
             // Skipped rather than failed: running the ignored tests with only one
             // kind of radio to hand should not look like a broken relay.
             println!("LORATRIX_MESHTASTIC_HOST is unset, so there is no radio to talk to");
@@ -1567,10 +1584,7 @@ mod tests {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .try_init();
-        let backend = backend(Transport::Tcp {
-            host: host.to_string_lossy().into_owned(),
-            port: None,
-        });
+        let backend = backend(link);
 
         let (tx, mut rx) = mpsc::channel(16);
         let listener = tokio::spawn(async move {

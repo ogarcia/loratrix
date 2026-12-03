@@ -1572,12 +1572,12 @@ mod tests {
             [[networks]]
             name = "lora"
             kind = "meshtastic"
-            transport = {{ type = "tcp", host = "192.168.1.41" }}
+            transport = {{ type = "tcp", host = "192.0.2.41" }}
 
             [[networks]]
             name = "mc"
             kind = "meshcore"
-            transport = {{ type = "tcp", host = "192.168.1.161" }}
+            transport = {{ type = "tcp", host = "192.0.2.161" }}
 
             {rooms}
             "#

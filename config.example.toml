@@ -72,12 +72,12 @@ access_token_file = "~/.config/loratrix/token"
 [[networks]]
 name = "lora"
 kind = "meshtastic"
-transport = { type = "tcp", host = "192.168.1.41" }   # port defaults to 4403
+transport = { type = "tcp", host = "192.0.2.41" }   # port defaults to 4403
 
 [[networks]]
 name = "mc"
 kind = "meshcore"
-transport = { type = "tcp", host = "192.168.1.161" }  # port defaults to 5000
+transport = { type = "tcp", host = "192.0.2.161" }  # port defaults to 5000
 
 # Other transports:
 #transport = { type = "serial", port = "/dev/ttyACM0" }   # baud defaults to 115200

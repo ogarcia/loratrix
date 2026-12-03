@@ -482,12 +482,20 @@ default and skip themselves when told nothing to talk to. They only listen, and
 cost no airtime:
 
 ```sh
-LORATRIX_MESHCORE_HOST=192.168.1.161 \
-LORATRIX_MESHTASTIC_HOST=192.168.1.41 \
+LORATRIX_MESHCORE_HOST=192.0.2.161 \
+LORATRIX_MESHTASTIC_HOST=192.0.2.41 \
 LORATRIX_MATRIX_CREDENTIALS=credentials.json \
 LORATRIX_MATRIX_ROOMS='!one,!two' \
   cargo test --all-features -- --ignored --nocapture
 ```
+
+`LORATRIX_MESHCORE_PORT` and `LORATRIX_MESHTASTIC_PORT` say where to look when
+it is not the standard port, which it often is not: a radio serves few clients
+at once — a MeshCore node serves exactly one — so anything already relaying has
+the radio to itself, and a test has to be pointed at whatever is fronting it
+instead. Two clients wanting the same MeshCore radio does not look like an
+error, either: the handshake succeeds, the radio answers, and the link drops a
+second later.
 
 `LORATRIX_MATRIX_HISTORY=6` additionally parses real events the rooms already
 hold, which is what catches a homeserver whose JSON is not the shape we expect.
@@ -496,7 +504,11 @@ One test does transmit, and stays quiet unless told exactly what to say — on a
 real mesh, real people read it:
 
 ```sh
-LORATRIX_MESHCORE_HOST=192.168.1.161 LORATRIX_MESHCORE_CHANNEL=GALICIA \
+LORATRIX_MESHCORE_HOST=192.0.2.161 LORATRIX_MESHCORE_CHANNEL=GALICIA \
 LORATRIX_MESHCORE_SEND='Hello folks' \
   cargo test --all-features -- --ignored --nocapture sends_to
 ```
+
+Without `LORATRIX_MESHCORE_SEND` it lists the channels the radio is subscribed
+to and stops, which is how to find out what to name.
+

@@ -521,7 +521,7 @@ mod tests {
         [[networks]]
         name = "lora"
         kind = "meshtastic"
-        transport = { type = "tcp", host = "192.168.1.41" }
+        transport = { type = "tcp", host = "192.0.2.41" }
 
         [[rooms]]
         id = "!room:example.org"
@@ -574,12 +574,12 @@ mod tests {
             [[networks]]
             name = "lora"
             kind = "meshtastic"
-            transport = { type = "tcp", host = "192.168.1.41" }
+            transport = { type = "tcp", host = "192.0.2.41" }
 
             [[networks]]
             name = "mc"
             kind = "meshcore"
-            transport = { type = "tcp", host = "192.168.1.161" }
+            transport = { type = "tcp", host = "192.0.2.161" }
 
             [[rooms]]
             id = "!room:example.org"
@@ -609,7 +609,7 @@ mod tests {
             (r#"{ type = "ble", address = "" }"#, "a BLE address"),
         ] {
             let raw = MINIMAL.replace(
-                r#"transport = { type = "tcp", host = "192.168.1.41" }"#,
+                r#"transport = { type = "tcp", host = "192.0.2.41" }"#,
                 &format!("transport = {transport}"),
             );
             let error = parse(&raw).expect_err("an empty target must be rejected");
